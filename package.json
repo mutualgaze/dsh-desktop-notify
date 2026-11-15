@@ -11,15 +11,15 @@
     "taskbar"
   ],
   "license": "MIT",
-  "author": "zzc2127882990-ship-it <2127882990@qq.com>",
+  "author": "mutualgaze <2127882990@qq.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zzc2127882990-ship-it/dsh-desktop-notify.git"
+    "url": "git+https://github.com/mutualgaze/dsh-desktop-notify.git"
   },
   "bugs": {
-    "url": "https://github.com/zzc2127882990-ship-it/dsh-desktop-notify/issues"
+    "url": "https://github.com/mutualgaze/dsh-desktop-notify/issues"
   },
-  "homepage": "https://github.com/zzc2127882990-ship-it/dsh-desktop-notify#readme",
+  "homepage": "https://github.com/mutualgaze/dsh-desktop-notify#readme",
   "exports": {
     ".": {
       "default": "./entry-7.js"
