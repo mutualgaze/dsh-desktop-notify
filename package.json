@@ -1,0 +1,63 @@
+{
+  "name": "dsh-desktop-notify",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DeepSeek Harness 桌面提醒：需要你确认 / 运行结束时弹 Windows 通知，并在任务栏图标角上亮一枚黑底数字徽标（出错时是红色叹号）",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "notification",
+    "taskbar"
+  ],
+  "license": "MIT",
+  "author": "zzc2127882990-ship-it <2127882990@qq.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zzc2127882990-ship-it/dsh-desktop-notify.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zzc2127882990-ship-it/dsh-desktop-notify/issues"
+  },
+  "homepage": "https://github.com/zzc2127882990-ship-it/dsh-desktop-notify#readme",
+  "exports": {
+    ".": {
+      "default": "./entry-7.js"
+    },
+    "./client": {
+      "default": "./client.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "entry-2.js",
+    "entry-3.js",
+    "entry-4.js",
+    "entry-5.js",
+    "entry-6.js",
+    "entry-7.js",
+    "client.js",
+    "lib/raise-window.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

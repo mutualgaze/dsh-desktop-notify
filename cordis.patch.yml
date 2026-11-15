@@ -1,0 +1,11 @@
+# dsh-desktop-notify —— bundle patch
+#
+# 一行同时挂起两半：
+#   - 宿主半（index.js）：旁听 approval/request、user-questions/request、
+#     api-session/status、agent/error，挂内部路由，并驱动任务栏状态点与窗口前置；
+#   - 客户端半（client.js）：订阅提醒，用 HTML5 Notification 弹 Windows 通知。
+#
+# 客户端半的模块图顺序在 package.json 的 dsh.client.inject 里声明，这里不重复。
+- insert:
+    - id: desktop-notify
+      name: dsh-desktop-notify

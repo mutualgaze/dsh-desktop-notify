@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Desktop alerts",
+    "description": "Show a Windows notification when DeepSeek Harness needs your confirmation, finishes a run, or hits an error, and light a colored dot on the taskbar icon (yellow = waiting for you, green = finished, red = error)."
+  }
+}
