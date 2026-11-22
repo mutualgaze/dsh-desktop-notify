@@ -1,6 +1,6 @@
 {
   "name": "dsh-desktop-notify",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "DeepSeek Harness 桌面提醒：需要你确认 / 运行结束时弹 Windows 通知，并在任务栏图标角上亮一枚黑底数字徽标（出错时是红色叹号）",
   "keywords": [
@@ -22,7 +22,7 @@
   "homepage": "https://github.com/mutualgaze/dsh-desktop-notify#readme",
   "exports": {
     ".": {
-      "default": "./entry-7.js"
+      "default": "./entry-10.js"
     },
     "./client": {
       "default": "./client.js"
@@ -33,17 +33,14 @@
   },
   "files": [
     "index.js",
-    "entry-2.js",
-    "entry-3.js",
-    "entry-4.js",
-    "entry-5.js",
-    "entry-6.js",
-    "entry-7.js",
     "client.js",
     "lib/raise-window.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "actionable/",
+    "entry-10.js",
+    "docs/"
   ],
   "dsh": {
     "bundle": {

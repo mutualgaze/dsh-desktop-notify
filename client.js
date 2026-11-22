@@ -54,10 +54,27 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: [],
+      inject: ['uiWorkspace'],
       apply(ctx) {
         /** 客户端半的版本号：改代码时递增，/ping 里能看出页面加载的到底是不是新代码。 */
-        const CLIENT_VERSION = 'v10'
+        const CLIENT_VERSION = 'v20'
+        /**
+         * 切会话服务（uiWorkspace）是懒注入的：用 ctx.inject 等它出现，
+         * 不写进 inject:[]，免得服务缺失时把整个客户端插件卡死。
+         */
+        let workspace = null
+        let injectFired = false
+        try {
+          ctx.inject(['uiWorkspace'], (scope) => {
+            injectFired = true
+            workspace = scope.uiWorkspace ?? null
+            scope.effect(() => () => {
+              workspace = null
+            })
+          })
+        } catch {
+          /* 老版本壳没有注入能力：退化成只提窗 */
+        }
         /** 已处理过的最大事件 id；-1 表示还没和宿主对过游标。 */
         let cursor = -1
         /** 最近一次收起卡片的时刻；用来挡掉 Windows 收回卡片时的焦点回弹。 */
@@ -72,8 +89,56 @@ window.__ModuleLoader__.load({
         let dirty = false
         /** 已经弹过/见过的 id（SSE 和轮询可能同时送同一条）。 */
         const seen = new Set()
+        /** 宿主半自己会用可点击通知弹的类别（/state 的 hostKinds），这里别重复弹。 */
+        let hostKinds = new Set()
+        /** 最近一次处理的「去回复」时间戳，避免 SSE 与轮询重复切。 */
+        let lastFocusAt = 0
+        try {
+          const probe = { injectFired: injectFired };
+          const put = (key, fn) => {
+            try {
+              probe[key] = fn();
+            } catch (err) {
+              probe[key] = 'ERR ' + String(err && err.message ? err.message : err).slice(0, 60);
+            }
+          };
+          put('get', () => typeof ctx.get);
+          put('inject', () => typeof ctx.inject);
+          put('wsProp', () => typeof ctx.uiWorkspace);
+          put('wsGet', () => {
+            const got = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined;
+            return got === null ? 'null' : typeof got;
+          });
+          put('wsKind', () => Object.prototype.toString.call(ctx.uiWorkspace));
+          put('wsOwn', () => Object.keys(ctx.uiWorkspace || {}).slice(0, 40));
+          put('wsProto', () => {
+            const proto = Object.getPrototypeOf(ctx.uiWorkspace) || {};
+            return Object.getOwnPropertyNames(proto).slice(0, 40);
+          });
+          put('wsCandidates', () => {
+            const ws = ctx.uiWorkspace || {};
+            const out = {};
+            ['openSession', 'open', 'reveal', 'navigate', 'show', 'focus', 'select', 'activate'].forEach((name) => {
+              try {
+                out[name] = typeof ws[name];
+              } catch (err) {
+                out[name] = 'ERR';
+              }
+            });
+            return out;
+          });
+          put('keys', () => Object.keys(ctx || {}).slice(0, 40));
+          put('win', () => Object.keys(window).filter((k) => /dsh|router|nav|workspace/i.test(k)).slice(0, 20));
+          report({ stage: 'ctx-probe', probe: probe });
+        } catch (err) {
+          report({ stage: 'ctx-probe-fail', error: String(err).slice(0, 120) });
+        }
         let disposed = false
         let pollTimer = null
+        /** 同一时刻只允许一轮 poll：focus / visibilitychange 可能连发两次 kickPoll。 */
+        let pollInFlight = false
+        /** 轮询进行中又来了 kickPoll：这一轮结束后立刻补跑一次，不叠两圈定时器。 */
+        let pollQueued = false
         let source = null
         let streamErrors = 0
 
@@ -226,23 +291,48 @@ window.__ModuleLoader__.load({
               watched = true
               continue
             }
+            // 宿主半已经用带按钮的 Windows 通知弹过这一类（/state 的 hostKinds）：别重复弹。
+            if (hostKinds.has(event.kind) && event.test !== true) continue
             dirty = true
             show(event)
           }
           if (watched) acknowledge('watching')
         }
 
+        /** 回到窗口时立刻汇报一次 focused，让宿主马上撤气泡，不等下一轮 5 秒轮询。 */
+        function kickPoll() {
+          try {
+            if (disposed) return
+            if (pollTimer !== null) {
+              window.clearTimeout(pollTimer)
+              pollTimer = null
+            }
+            poll()
+          } catch {
+            /* 忽略 */
+          }
+        }
+
         async function poll() {
           if (disposed) return
+          // 并发保护：两轮 poll 各开一个 5 秒定时器，轮询会越滚越多。
+          if (pollInFlight) {
+            pollQueued = true
+            return
+          }
+          pollInFlight = true
           try {
             const response = await fetch(`${PREFIX}/state`, {
               method: 'POST',
               cache: 'no-store',
               headers: { [HEADER]: '1', 'content-type': 'application/json' },
-              body: JSON.stringify({ since: cursor }),
+              body: JSON.stringify({ since: cursor, focused: document.visibilityState === 'visible' && document.hasFocus() }),
             })
             if (response.ok) {
               const data = await response.json()
+              // 宿主半声明它自己会弹哪些类别（带按钮的 Windows 通知），用来去重。
+              if (Array.isArray(data?.hostKinds)) hostKinds = new Set(data.hostKinds.map(String))
+              if (data?.focus) focusSession(data.focus)
               report({ stage: 'poll', since: cursor, ok: true, ids: Array.isArray(data?.events) ? data.events.map((e) => (e && typeof e.id === 'number' ? e.id : null)) : null })
               if (cursor < 0) {
                 // 刚加载：只对游标，不回放历史，免得一打开页面刷出一堆旧提醒。
@@ -255,9 +345,163 @@ window.__ModuleLoader__.load({
           } catch {
             report({ stage: 'poll-error' })
             /* 宿主半没加载 / 网络抖动：下一轮再试 */
+          } finally {
+            pollInFlight = false
           }
           if (disposed) return
-          pollTimer = window.setTimeout(poll, POLL_MS)
+          pollTimer = window.setTimeout(poll, pollQueued ? 0 : POLL_MS)
+          pollQueued = false
+        }
+
+        /**
+         * 气泡已经替用户做了决定，就把宿主应用里同一张审批卡片按对应按钮点掉。
+         * DSH 客户端的卡片是它自己的本地等待，没有远程关闭接口；这里只做一次
+         * 「文本唯一命中 + 按钮可用」的保守点击，命中不了就什么都不做。
+         */
+        /**
+         * 宿主半发来「去回复」：把主视图切到对应会话。
+         * 用 uiWorkspace.openSession——它既保留会话又显示对话，是壳里唯一的导航动作。
+         */
+        function focusSession(payload) {
+          const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : ''
+          const at = Number(payload?.at)
+          if (sessionId === '' || !Number.isFinite(at) || at <= lastFocusAt) return
+          lastFocusAt = at
+          try {
+            const tries = [
+              () => ctx.uiWorkspace,
+              () => (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null),
+              () => workspace,
+            ]
+            let target = null
+            for (const get of tries) {
+              try {
+                const value = get()
+                if (value) {
+                  target = value
+                  break
+                }
+              } catch {
+                /* 未声明注入的服务会抛错，换下一个来源 */
+              }
+            }
+            if (target && typeof target.openSession === 'function') {
+              try {
+                target.openSession(sessionId)
+                report({ stage: 'focus-open', id: sessionId.slice(0, 40) })
+                return
+              } catch (err) {
+                report({
+                  stage: 'focus-call-failed',
+                  id: sessionId.slice(0, 40),
+                  error: String(err && err.message ? err.message : err).slice(0, 160),
+                })
+                return
+              }
+            }
+          } catch {
+            /* 服务不可用：退化成只提窗 */
+          }
+          report({ stage: 'focus-unavailable', id: sessionId.slice(0, 40) })
+        }
+
+        function dismissQuestionCard(payload) {
+          const match = typeof payload?.match === 'string' ? payload.match.trim() : ''
+          const label = typeof payload?.label === 'string' ? payload.label.trim() : ''
+          if (match === '' || label === '') return
+          const norm = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+          const textOf = (node) => norm(node.textContent)
+          let cards = []
+          try {
+            cards = Array.from(document.querySelectorAll('div,section,article,li')).filter((node) => {
+              if (!textOf(node).includes(match)) return false
+              return Array.from(node.querySelectorAll('button')).some((b) => textOf(b).includes('提交'))
+            })
+            cards.sort((a, b) => textOf(a).length - textOf(b).length)
+          } catch {
+            return
+          }
+          const card = cards[0]
+          if (card === undefined) {
+            report({ stage: 'question-ui-dismiss-miss', why: 'no-card', match: match.slice(0, 24) })
+            return
+          }
+          let cands = []
+          try {
+            cands = Array.from(card.querySelectorAll('button,[role="button"],[role="radio"],li,label,div'))
+              .filter((node) => {
+                const body = textOf(node)
+                return body !== '' && body.includes(label)
+              })
+              .sort((a, b) => textOf(a).length - textOf(b).length)
+          } catch {
+            return
+          }
+          if (cands.length === 0) {
+            report({ stage: 'question-ui-dismiss-miss', why: 'no-option', label: label.slice(0, 16) })
+            return
+          }
+          // 最内层点一次，它的父级再点一次：不同版本把点击处理器挂在不同层级
+          for (const node of cands.slice(0, 2)) {
+            try {
+              node.click()
+              if (node.parentElement && node.parentElement !== card) node.parentElement.click()
+            } catch {
+              /* 继续 */
+            }
+          }
+          const trySubmit = (attempt) => {
+            let buttons = []
+            try {
+              buttons = Array.from(card.querySelectorAll('button'))
+            } catch {
+              return
+            }
+            const submit = buttons.find((b) => textOf(b).includes('提交') && b.disabled !== true)
+            if (submit !== undefined) {
+              submit.click()
+              report({ stage: 'question-ui-dismiss', label: label.slice(0, 16), attempt })
+              return
+            }
+            if (attempt < 3) {
+              setTimeout(() => trySubmit(attempt + 1), 350)
+              return
+            }
+            report({
+              stage: 'question-ui-dismiss-miss',
+              why: 'no-submit',
+              buttons: buttons.slice(0, 6).map((b) => textOf(b).slice(0, 8) + (b.disabled === true ? '(x)' : '')),
+            })
+          }
+          setTimeout(() => trySubmit(1), 350)
+        }
+
+        function dismissApprovalCard(payload) {
+          const match = typeof payload?.match === 'string' ? payload.match.trim() : ''
+          if (match === '') return
+          let cards = []
+          try {
+            cards = Array.from(document.querySelectorAll('[data-approval-key]'))
+          } catch {
+            return
+          }
+          const hits = cards.filter((node) => (node.textContent ?? '').includes(match))
+          if (hits.length !== 1) return
+          const card = hits[0]
+          const wanted =
+            payload.decision === 'deny' ? /^(拒绝|reject)/i : /^(允许一次|允许|allow once|allow)/i
+          let target = null
+          for (const node of Array.from(card.querySelectorAll('button'))) {
+            const label = (node.textContent ?? '').trim()
+            if (node.disabled) continue
+            if (wanted.test(label)) {
+              target = node
+              break
+            }
+          }
+          if (target === null) return
+          target.click()
+          report({ stage: 'ui-dismiss', decision: String(payload.decision ?? '') })
         }
 
         function openStream() {
@@ -274,6 +518,27 @@ window.__ModuleLoader__.load({
             try {
               const data = JSON.parse(message.data)
               if (cursor < 0 && Number.isInteger(data?.cursor)) cursor = data.cursor
+            } catch {
+              /* 忽略坏帧 */
+            }
+          })
+          source.addEventListener('focus', (message) => {
+            try {
+              focusSession(JSON.parse(message.data))
+            } catch {
+              /* 忽略坏帧 */
+            }
+          })
+          source.addEventListener('ui-dismiss-question', (message) => {
+            try {
+              dismissQuestionCard(JSON.parse(message.data))
+            } catch {
+              /* 忽略坏帧 */
+            }
+          })
+          source.addEventListener('ui-dismiss', (message) => {
+            try {
+              dismissApprovalCard(JSON.parse(message.data))
             } catch {
               /* 忽略坏帧 */
             }
@@ -323,6 +588,7 @@ window.__ModuleLoader__.load({
             return
           }
           acknowledge('focus')
+          kickPoll()
         }
         const onBlur = () => {
           lastBlurAt = Date.now()
@@ -332,6 +598,7 @@ window.__ModuleLoader__.load({
           if (document.visibilityState !== 'visible') return
           if (justDismissed()) return
           acknowledge('visible')
+          kickPoll()
         }
 
         try {

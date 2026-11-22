@@ -36,6 +36,9 @@ import {
   isOverlayState,
   resolveTargetProcessId,
 } from './lib/raise-window.js?rev=6'
+// 可点击通知的后端（Windows 真实现；macOS 桩；其它平台 noop）。
+// 注意：改了 actionable/ 里的文件后，同样要把 ?rev= 加一，重载才会拿到新代码。
+import { createBackend, capabilitiesFor, DECISIONS } from './actionable/js/backends/index.js?rev=1'
 
 /** Cordis 插件名（诊断与 patch 行定位用）。 */
 export const name = 'desktop-notify'
@@ -59,6 +62,9 @@ const HEARTBEAT_MS = 20_000
 /** 单条文案的截断上限。 */
 const TITLE_LIMIT = 120
 const BODY_LIMIT = 300
+
+/** 通知等用户点按钮的时长；超时后回到应用内卡片继续等。 */
+const NOTIFY_TIMEOUT_MS = 120_000
 
 /** 宿主半版本，直接读同目录 package.json（单一事实来源）。 */
 const VERSION = (() => {
@@ -150,6 +156,85 @@ export function apply(ctx) {
     },
   })
 
+  /**
+   * 可点击通知后端。
+   *
+   * 宿主半跑在 Electron 主进程里（普通用户令牌），所以能把 WinRT toast 弹出来、
+   * 也能在第一次用到时把 AUMID 与 dsh-notify 协议写进 HKCU。
+   * 其它平台拿到的是桩/空后端（capabilities().buttons === false），行为与旧版一致。
+   */
+  const notifyBackend = (() => {
+    try {
+      return createBackend({ platform: process.platform })
+    } catch (error) {
+      ctx.logger?.warn?.(`[desktop-notify] 通知后端创建失败，退回 HTML5 通知：${String(error)}`)
+      return null
+    }
+  })()
+  // 「去回复」：后端默认用 WScript.Shell.AppActivate(pid) 提窗口，在 Electron 里不可靠；
+  // 改成复用插件自己的 raiser（Win32 SetForegroundWindow + AttachThreadInput，已知有效）。
+  if (notifyBackend !== null) {
+    try {
+      notifyBackend.raiseImpl = () => {
+        const target = resolveTargetProcessId()
+        if (target === undefined) return false
+        return raiser.raise(target) === true
+      }
+    } catch {
+      /* 保持后端默认实现 */
+    }
+  }
+
+  const backendCaps = (() => {
+    try {
+      return notifyBackend?.capabilities() ?? capabilitiesFor(process.platform)
+    } catch {
+      return { buttons: false, reply: false, badge: false, raise: false }
+    }
+  })()
+  /** 用户点过「本次会话允许」的 `sessionId:toolName`。 */
+  const sessionAllowed = new Set()
+
+  /** 客户端最近一次自报「窗口在前台」的时间：眼前已有卡片就不再弹气泡。 */
+  let lastFocusedAt = 0
+  /** 最近一次「去回复」要切到的会话；/state 兜底下发，SSE 断线时也能切。 */
+  let lastFocus = null
+  /** 当前挂着的所有气泡：key -> { at }。并发审批/提问各记各的，回窗时一并撤。 */
+  const openToasts = new Map()
+
+  /**
+   * 撤掉正在显示的气泡（双通道互通：应用内先处理掉时调用）。
+   * explicitKey 用在「气泡已经让出 openToastKey、但还要补撤一次」的场景：
+   * 提问气泡应用内先答时，spawn PowerShell 要几百毫秒，气泡可能还没冒出来。
+   */
+  /** 撤掉一条气泡（按它自己的 key），撤到了返回 true。 */
+  function dismissToast(key, reason) {
+    if (typeof key !== 'string' || key === '') return false
+    if (!openToasts.has(key)) return false
+    openToasts.delete(key)
+    try {
+      notifyBackend?.dismiss?.(key)
+      ctx.logger?.info?.(`[desktop-notify] 撤掉气泡（${String(reason)}）`)
+    } catch {
+      /* 撤气泡失败不影响审批本身 */
+    }
+    return true
+  }
+
+  /**
+   * 撤气泡。
+   * - 不传 explicitKey：把所有还挂着的气泡都撤掉（窗口回到前台时用）。
+   * - 传 explicitKey：只撤那一条（应用内先处理、补撤时用），不会误撤别人的。
+   */
+  function dismissOpenToast(reason, explicitKey) {
+    if (explicitKey !== undefined) return dismissToast(explicitKey, reason) ? 1 : 0
+    let count = 0
+    for (const key of [...openToasts.keys()]) {
+      if (dismissToast(key, reason)) count += 1
+    }
+    return count
+  }
+
   /** 递增的提醒 id（事件游标）。 */
   let seq = 0
   /** 最近若干条提醒；`ack` 表示用户已经看过。 */
@@ -213,7 +298,39 @@ export function apply(ctx) {
     raiser.overlay(want.state, target, badgeLabel(want.state, want.count), changed && want.state !== 'none')
   }
 
-  /** 向所有 SSE 订阅者推一条。 */
+  /** 向所有 SSE 订阅者推一条自定义事件。 */
+  function broadcastNamed(name, payload) {
+    const frame = `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`
+    for (const res of subscribers) {
+      try {
+        res.write(frame)
+      } catch {
+        subscribers.delete(res)
+      }
+    }
+  }
+
+  /**
+   * 让前端替用户把这条审批对应的应用内卡片点掉。
+   * 气泡先给答案时，应用内卡片是 DSH 客户端自己的本地等待，宿主侧没有远程关闭接口；
+   * 只能把决定告诉客户端，由它在 DOM 里点一下同一张卡片上的按钮，让宿主 UI 正常收尾。
+   */
+  function dismissInAppCard(reason, toolName, decision) {
+    const text = String(reason ?? '').trim()
+    const match = text === '' ? String(toolName ?? '').trim() : text.slice(0, 120)
+    if (match === '') return
+    broadcastNamed('ui-dismiss', { match, decision })
+  }
+
+    /** 气泡里点了「去回复」：让前端把窗口切到这条审批所属的会话。 */
+  function focusSession(sessionId) {
+    if (sessionId === undefined || sessionId === null) return
+    const at = Date.now()
+    lastFocus = { sessionId: String(sessionId), at }
+    broadcastNamed('focus', lastFocus)
+  }
+
+/** 向所有 SSE 订阅者推一条。 */
   function broadcast(event) {
     const frame = `event: alert\ndata: ${JSON.stringify(event)}\n\n`
     for (const res of subscribers) {
@@ -272,10 +389,13 @@ export function apply(ctx) {
    */
   function onApprovalRequest(req, next) {
     let key = null
+    let sessionId = null
+    let toolName = '工具'
+    let reason = ''
     try {
-      const sessionId = req?.agent?.id ?? null
-      const toolName = text(req?.toolName ?? '工具', 60)
-      const reason = text(
+      sessionId = req?.agent?.id ?? null
+      toolName = text(req?.toolName ?? '工具', 60)
+      reason = text(
         req?.displayReason?.zh ?? req?.displayReason?.en ?? req?.reason ?? '',
         BODY_LIMIT,
       )
@@ -300,19 +420,116 @@ export function apply(ctx) {
         /* 同上 */
       }
     }
-    let outcome
-    try {
-      outcome = next()
-    } catch (error) {
+
+    const allowKey = `${String(sessionId)}:${toolName}`
+
+    // 用户点过「本次会话允许」：同一会话、同一工具的后续审批直接放行，不再弹卡片。
+    if (backendCaps.buttons && sessionAllowed.has(allowKey)) {
       settle()
-      throw error
+      ctx.logger?.info?.(`[desktop-notify] 本次会话允许命中：${allowKey}`)
+      return Promise.resolve('allowed-once')
     }
-    return Promise.resolve(outcome).then(
-      (value) => {
+
+    // 双通道并行（用户要求：DSH 不在前台时卡片和气泡一起出现）：
+    // 应用内卡片立即放行，同时弹气泡；谁先给出答案就用谁的。
+    let uiStarted = null
+    const startUi = () => {
+      if (uiStarted !== null) return uiStarted
+      try {
+        uiStarted = Promise.resolve(next()).then((value) => ({ source: 'ui', value }))
+      } catch (error) {
+        uiStarted = Promise.reject(error)
+      }
+      uiStarted.catch(() => {})
+      return uiStarted
+    }
+
+    const uiStartedPromise = startUi()
+
+    // 窗口就在眼前 / 没有按钮后端：只用应用内卡片，和旧行为一致。
+    if (!backendCaps.buttons || notifyBackend === null || Date.now() - lastFocusedAt < 3_000) {
+      return uiStartedPromise.then(
+        (hit) => {
+          settle()
+          return hit.value
+        },
+        (error) => {
+          settle()
+          throw error
+        },
+      )
+    }
+
+    if (key !== null) openToasts.set(key, { at: Date.now() })
+    const toastResult = notifyBackend
+      .notify({
+        kind: 'approval',
+        title: '需要你的确认',
+        body: reason === '' ? `${toolName} 正在等你确认` : `${toolName}：${reason}`,
+        sessionId: sessionId === null ? undefined : String(sessionId),
+        eventId: key ?? `approval:${String(sessionId)}:${Date.now().toString(36)}`,
+        actions: {
+          allow: '允许',
+          sessionAllow: '本次会话允许',
+          deny: '拒绝',
+          reply: '去回复',
+        },
+        timeoutMs: NOTIFY_TIMEOUT_MS,
+      })
+      .then(
+        (result) => ({ source: 'toast', result }),
+        () => ({ source: 'toast', result: { decision: 'unsupported' } }),
+      )
+
+    // 谁先到：卡片点了 → 撤气泡；气泡点了 → 直接结算。
+    // 气泡先给答案时，应用内卡片是客户端自己的本地等待，宿主侧没有远程关闭接口，
+    // 所以把决定推给前端，由它点掉卡片上对应的按钮（dismissInAppCard → client.js）。
+    return Promise.race([toastResult, uiStartedPromise]).then(
+      async (winner) => {
+        if (winner.source === 'ui') {
+          if (key !== null) {
+            dismissOpenToast('应用内先处理', key)
+            // 气泡可能还没被 PowerShell 拉起来：1.5 秒后再撤一次（绕过 Map 守卫）。
+            try {
+              const timer = typeof setTimeout === 'function' ? setTimeout : null
+              if (timer !== null) {
+                timer(() => {
+                  try {
+                    notifyBackend?.dismiss?.(key)
+                  } catch {
+                    /* 尽力而为 */
+                  }
+                }, 1500).unref?.()
+              }
+            } catch {
+              /* 同上 */
+            }
+          }
+          settle()
+          return winner.value
+        }
+        if (key !== null) dismissOpenToast('气泡已结算', key)
+        const decision = winner.result?.decision
+        if (decision === DECISIONS.ALLOW || decision === DECISIONS.ALLOW_SESSION) {
+          if (decision === DECISIONS.ALLOW_SESSION) sessionAllowed.add(allowKey)
+          dismissInAppCard(reason, toolName, 'allow')
+          settle()
+          return 'allowed-once'
+        }
+        if (decision === DECISIONS.DENY) {
+          dismissInAppCard(reason, toolName, 'deny')
+          settle()
+          return 'rejected'
+        }
+        // reply / dismissed / timeout / unsupported：等应用内卡片给答案。
+        // 「去回复」额外让前端把窗口切到这条审批的会话（提窗由后端 raiseWindow 负责）。
+        if (decision === DECISIONS.REPLY) focusSession(sessionId)
+        const hit = await uiStartedPromise
         settle()
-        return value
+        return hit.value
       },
       (error) => {
+        if (key !== null) dismissOpenToast('气泡出错', key)
         settle()
         throw error
       },
@@ -321,13 +538,23 @@ export function apply(ctx) {
 
   /** user-questions/request 的旁听（同样只旁听、不改变走向）。 */
   function onUserQuestionRequest(req, next) {
+    const sessionId = req?.agent?.id ?? null
+    const first = Array.isArray(req?.questions) ? req.questions[0] : undefined
+    const kind = first?.intent?.kind
+    const title = kind === 'plan-review' ? '计划等你批准' : 'DSH 在等你回答'
+    const question = text(first?.question ?? first?.header ?? '', BODY_LIMIT)
+    const options = Array.isArray(first?.options)
+      ? first.options
+          .map((option, index) => {
+            const label = text(option?.label ?? option?.title ?? option?.value ?? '', 40)
+            const id = String(option?.value ?? option?.label ?? index)
+            return label === '' ? null : { id, label }
+          })
+          .filter(Boolean)
+      : []
+    const choices = options.length >= 2 && options.length <= 4 ? options : []
     let key = null
     try {
-      const sessionId = req?.agent?.id ?? null
-      const first = Array.isArray(req?.questions) ? req.questions[0] : undefined
-      const kind = first?.intent?.kind
-      const title = kind === 'plan-review' ? '计划等你批准' : 'DSH 在等你回答'
-      const question = text(first?.question ?? first?.header ?? '', BODY_LIMIT)
       key = `question:${String(sessionId)}:${String(req?.wait?.callId ?? question)}`
       if (!pending.has(key)) {
         openPending('question', sessionId, key)
@@ -349,25 +576,115 @@ export function apply(ctx) {
         /* 同上 */
       }
     }
-    let answer
-    try {
-      answer = next()
-    } catch (error) {
-      settle()
-      throw error
+    const startUi = () => {
+      try {
+        return Promise.resolve(next()).then((value) => ({ source: 'ui', value }))
+      } catch (error) {
+        return Promise.reject(error)
+      }
     }
-    return Promise.resolve(answer).then(
-      (value) => {
+
+    if (notifyBackend === null || backendCaps.buttons !== true || choices.length === 0) {
+      let answer
+      try {
+        answer = next()
+      } catch (error) {
         settle()
-        return value
+        throw error
+      }
+      return Promise.resolve(answer).then(
+        (value) => {
+          settle()
+          return value
+        },
+        (error) => {
+          settle()
+          throw error
+        },
+      )
+    }
+
+    // 带上选项按钮的气泡：气泡先答就用气泡；气泡不答再回落到应用内卡片。
+    // 先登记成「当前挂着的气泡」：应用内先答、窗口回到前台（/state focused）时
+    // 都要能把它撤掉；提问没有「去回复」语义，openToastStartUi 置空。
+    if (key !== null) openToasts.set(key, { at: Date.now() })
+    const uiResult = startUi()
+    uiResult.catch(() => {})
+    const toastResult = notifyBackend
+      .notify({
+        kind: 'question',
+        title,
+        body: question === '' ? '有一个问题需要你回答' : question,
+        sessionId,
+        eventId: key,
+        choices,
+        timeoutMs: NOTIFY_TIMEOUT_MS,
+      })
+      .catch(() => ({ decision: DECISIONS.UNSUPPORTED }))
+
+    return Promise.race([uiResult, toastResult]).then(
+      async (winner) => {
+        if (winner && winner.source === 'ui') {
+          // 气泡是异步拉起来的（spawn PowerShell 要几百毫秒），应用内先答完时
+          // 立刻撤一次、再等一会儿补撤一次，免得气泡在答案之后才冒出来。
+          // 出口先清登记，补撤用这条问题自己的 key（dismissOpenToast 的 explicitKey）。
+          const dismissedKey = key
+          try {
+            if (dismissedKey !== null) dismissOpenToast('应用内先处理', dismissedKey)
+          } catch {
+            /* 同样是尽力而为 */
+          }
+          try {
+            const timer = typeof setTimeout === 'function' ? setTimeout : null
+            if (timer !== null) {
+              timer(() => {
+                try {
+                  // 绕过 Map 守卫：这条气泡此时已经被摘掉了，但 PowerShell 可能刚把它拉起来。
+                  notifyBackend?.dismiss?.(dismissedKey)
+                } catch {
+                  /* 同上 */
+                }
+              }, 1500).unref?.()
+            }
+          } catch {
+            /* 同上 */
+          }
+          settle()
+          return winner.value
+        }
+        if (winner && winner.decision === DECISIONS.CHOICE) {
+          // 气泡已经收回去了，登记跟着清掉（顺手撤一次是幂等的）。
+          if (key !== null) dismissOpenToast('气泡已作答', key)
+          settle()
+          const chosen = choices.find((item) => item.id === winner.choiceId) ?? choices[0]
+          try {
+            // 气泡答完了，应用内那张卡片还在：让客户端按问题文本找到它，点同一个选项再提交。
+            if (question !== '') {
+              broadcastNamed('ui-dismiss-question', { match: question, label: chosen.label })
+            }
+          } catch {
+            /* 尽力而为 */
+          }
+          return {
+            answers: [{ id: String(first?.id ?? first?.questionId ?? 'answer'), selected: [chosen.id] }],
+          }
+        }
+        try {
+          if (key !== null) dismissOpenToast('回到卡片处理', key)
+        } catch {
+          /* 尽力而为 */
+        }
+        const fallback = await uiResult
+        settle()
+        return fallback.value
       },
       (error) => {
+        if (key !== null) dismissOpenToast('气泡出错', key)
         settle()
         throw error
       },
     )
   }
-
   /** 只给顶层会话发「跑完了」——子 agent 的会话由父会话汇总，避免一次任务刷屏。 */
   function isRootSession(sessionId) {
     try {
@@ -388,7 +705,7 @@ export function apply(ctx) {
       const was = runningState.get(id) ?? false
       runningState.set(id, isRunning === true)
       if (was && isRunning !== true && isRootSession(id)) {
-        push('finish', '运行结束', '这一轮已经跑完，点开看看结果。', id)
+        push('finish', '任务完成', '这一轮已经结束，点开看看结果。', id)
       }
     } catch {
       /* 忽略 */
@@ -412,7 +729,7 @@ export function apply(ctx) {
         push('error', '运行出错', message === '' ? '运行出错了，点开看看。' : message, id)
         return
       }
-      push('finish', '运行结束', '这一轮已经跑完，点开看看结果。', id)
+      push('finish', '任务完成', '这一轮已经结束，点开看看结果。', id)
     } catch {
       /* 忽略 */
     }
@@ -520,6 +837,8 @@ export function apply(ctx) {
         lastReport,
         recentReports,
         worker: 'v5',
+        platform: process.platform,
+        capabilities: backendCaps,
         targetProcessId: resolveTargetProcessId() ?? null,
       })
       return
@@ -532,11 +851,24 @@ export function apply(ctx) {
           return
         }
         const since = Number.isInteger(body?.since) ? body.since : -1
+        // 客户端每轮轮询都会带 focused：回到窗口前，就把还挂着的气泡收掉。
+        if (body?.focused === true) {
+          lastFocusedAt = Date.now()
+          if (openToasts.size > 0) {
+            dismissOpenToast('窗口回到前台')
+          }
+        }
         respond(res, 200, {
           ok: true,
           cursor: seq,
           badge,
           pending: pending.size,
+          platform: process.platform,
+          capabilities: backendCaps,
+          // 宿主半自己会弹的提醒类别：客户端半别跟着再弹一遍。
+          hostKinds: backendCaps.buttons ? ['approval', 'question'] : [],
+          // 最近 15 秒内的「去回复」目标：SSE 断线时客户端靠轮询兜底切会话。
+          focus: lastFocus !== null && Date.now() - lastFocus.at < 15_000 ? lastFocus : null,
           // since < 0 表示「只给我游标，不要回放历史」——页面刚加载时用。
           events: since < 0 ? [] : events.filter((event) => event.id > since),
         })
@@ -607,6 +939,36 @@ export function apply(ctx) {
           })
           return
         }
+        // 直接验证「带按钮的通知」后端：点「去回复」会提窗 + 让前端切到 sessionId。
+        if (body?.toast === true && notifyBackend !== null) {
+          const toastSessionId = body?.sessionId === undefined || body?.sessionId === null ? null : String(body.sessionId)
+          const toastKey = `test:${Date.now().toString(36)}`
+          // 登记到 openToastKey：窗口一回到前台，/state 的 focused 分支就能把这条气泡撤掉。
+          openToasts.set(toastKey, { at: Date.now() })
+          notifyBackend
+            .notify({
+              kind: 'approval',
+              title: text(body?.title ?? '测试通知', TITLE_LIMIT),
+              body: text(body?.body ?? '点「去回复」验证提窗与切会话。', BODY_LIMIT),
+              sessionId: toastSessionId ?? undefined,
+              eventId: toastKey,
+              actions: { allow: '允许', sessionAllow: '本次会话允许', deny: '拒绝', reply: '去回复' },
+              timeoutMs: NOTIFY_TIMEOUT_MS,
+            })
+            .then(
+              (result) => {
+                dismissOpenToast('自测结算', toastKey)
+                if (result?.decision === DECISIONS.REPLY) focusSession(toastSessionId)
+                respond(res, 200, { ok: true, result })
+              },
+              (error) => {
+                dismissOpenToast('自测出错', toastKey)
+                respond(res, 500, { ok: false, reason: String(error?.message ?? error) })
+              },
+            )
+          return
+        }
+
         const kind = ['approval', 'question', 'finish', 'error'].includes(body?.kind)
           ? body.kind
           : 'finish'

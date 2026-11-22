@@ -3,16 +3,19 @@
 DSH 桌面提醒插件：**需要你拍板**或**跑完/出错**时，在屏幕右下角弹一条 DeepSeek 通知，
 并在任务栏 DSH 图标上点亮一枚徽标（黑底数字 = 有几件事等你处理：等你拍板的、刚跑完的、出错的，全都算进去）。
 
-> 状态：✅ 已在 DSH 桌面版完成真实审批 / 运行结束 / 出错三类提醒的端到端验证（2026-11-15）。
+> 状态：✅ 三类提醒（审批 / 运行结束 / 出错）端到端验证通过（2026-11-15）；
+> ✅ 可点击通知（Windows）：气泡四按钮、「去回复」提窗并跳到对应会话、回窗自动撤气泡均已在真机验证（2026-11-19/22）；提问选项按钮已在气泡上点选验证（选项回传 → 提交答案 → 自动撤气泡，2026-11-22 18:26）；并发两条互不干扰（2026-11-22 18:24 验证）；在气泡上作答后，应用内同一张卡片会自动收起（2026-11-22 19:08 验证）。
 
 ## 目录
 
 | 文件 | 作用 |
 | --- | --- |
 | `index.js` | 宿主半。旁听 `approval/request`、`user-questions/request`、`session/event`（`turn/end`，跳过 subagent 会话）与 `agent/error`，记下提醒并提供 HTTP/SSE 接口。 |
-| `client.js` | 客户端半（页面里的 lazy factory）。收提醒 → `new Notification(...)` 弹 Windows toast；点通知让宿主把窗口提到前台。 |
+| `client.js` | 客户端半。审批/提问由宿主侧后端弹可点击气泡；这里负责 finish/error 的普通通知、任务栏点同步、以及「气泡已处理 → 撤掉应用内卡片」的 DOM 协作。 |
 | `lib/raise-window.js` | 常驻 `powershell.exe` worker：`ITaskbarList3.SetOverlayIcon` 画任务栏点、`SetForegroundWindow` 提窗口。 |
 | `cordis.patch.yml` | profile 里的插入行（`id: desktop-notify`）。 |
+| `entry-10.js` | 版本化入口（`export * from './index.js?rev=10'`），配合 `?rev=N` 做模块缓存失效。 |
+| `actionable/` | Windows 可点击通知后端：`show-toast.ps1` / `remove-toast.ps1` / `handler.cjs` / `install.ps1` / `uninstall.ps1` / `js/backends/`。 |
 
 ## 安装
 
@@ -33,6 +36,52 @@ DSH 桌面提醒插件：**需要你拍板**或**跑完/出错**时，在屏幕�
 - 同类提醒按 `key` 幂等（同一次审批不会重复弹）。
 - 子 agent（subagent）会话跑完**不报**，避免一次任务刷屏；只报顶层会话。
 - 你正看着 DSH 窗口时：提醒自动 ack，不弹 toast，点也立刻熄掉。
+
+## 可点击通知（Windows）
+
+| 审批气泡 | 提问气泡 | 应用内卡片 |
+| --- | --- | --- |
+| ![审批气泡（实拍）](docs/toast-approval.png) | ![提问气泡（实拍）](docs/toast-question.png) | ![应用内卡片](docs/in-app-card.png) |
+
+> 实拍（2026-11-22）：左=审批四按钮；中=提问选项按钮（点「选项 B」后回传 `action=option&value=选项 B`，答完自动撤气泡）；右=同一提问在应用内的卡片形态，两者会同时出现，先处理哪个都行。
+
+
+右下角的气泡不再只是一条说明，可以直接在上面处理：
+
+| 按钮 | 行为 |
+| --- | --- |
+| 允许 | 放行这一次，等同应用内卡片的「允许一次」。 |
+| 本次会话允许 | 同一会话里**同类工具**不再弹气泡、直接放行（DSH 本身没有这个语义，由插件记着）。 |
+| 拒绝 | 取消，命令不会执行。 |
+| 去回复 | 把 DSH 提到前台并**跳到对应会话**，由你在窗口里作答（不代答）。 |
+
+- 有 2–4 个选项的提问会把选项做成按钮，点一下直接作答；自由输入类仍然回应用内卡片。
+- 点「允许 / 本次会话允许 / 拒绝」不会跳窗口，结果通过本地回传（`127.0.0.1:45917/action`）交回宿主。
+- 你切回 DSH 窗口时，还挂着的气泡会被立刻撤掉（不用等它自己消失）。
+
+### 注册（首次自动）
+
+第一次弹气泡时插件会自己写注册表（HKCU，不需要管理员）：
+
+| 键 | 内容 |
+| --- | --- |
+| `HKCU\Software\Classes\AppUserModelId\DshDesktopNotifyLab` | 气泡抬头显示名（`DeepSeek Harness`）与图标。 |
+| `HKCU\Software\Classes\dsh-notify` | 协议激活，命令是 `"<wscript.exe>" //nologo "<...>\launch-handler.vbs" "%1"`（无控制台窗口；`install.ps1 -DirectNode` 可改回 node 直连，快 ~70ms 但会闪一下黑框）。 |
+
+状态写在 `actionable/state/install.json`；清理跑 `actionable/uninstall.ps1`（需普通权限）。
+
+### 已知限制
+
+- **没有输入框**：Windows 协议激活（`dsh-notify://…`）不携带 toast 输入框里的文本（已实测），所以「回复」只能在窗口里打字。
+- 通知进「通知中心」后按钮**还能点**（120 秒内有效）；超过 120 秒宿主已放弃等待，这时再点会被静默忽略。
+- 改过抬头显示名后，Windows 会缓存旧名，需要重启一次 explorer（或改 AUMID）才刷新。
+- 非 Windows 平台没有可点击后端，会退回普通 HTML5 通知（macOS 的 `terminal-notifier` 后端只留了接口，未实现）。
+- **系统层面的静音**：开着「请勿打扰」、或「全屏应用/投影/游戏时自动勿扰」被勾选时，Windows 只把通知放进通知中心，不弹横幅。这不是插件能绕过的，验证时先确认这两处。
+
+### 暂缓（下一次功能更新）
+
+- **「去回复」的真输入框**：Windows 协议激活拿不到 toast 输入框里的文本（实测），要做只能自建 COM 激活器并注册新的 AUMID，本轮不做；现在的「去回复」是把窗口提起来并跳到对应会话，由你在窗口里作答。
+- **macOS 后端**：`actionable/js/backends/darwin.js` 只有桩（返回 `unsupported`），按约定只留接口。
 
 ## HTTP 接口
 
