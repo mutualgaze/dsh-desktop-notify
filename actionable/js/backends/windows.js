@@ -156,6 +156,14 @@ class WindowsBackend {
    * 写失败不抛错：记 failed + degraded，后续通知降级成纯文本。
    */
   async ensureRegistered() {
+    // 卸载脚本会删掉 state/install.json：一旦它不在，说明注册可能已被清空（用户手动卸载、或换了机器），
+    // 这时不能继续相信内存里的 ok 状态，重新走一次安装把它补回来。
+    const stateFile = path.join(this.rootDir, 'state', 'install.json');
+    if ((this.registration.status === 'ok' || this.registration.status === 'skipped') && !fs.existsSync(stateFile)) {
+      this.log.warn('state/install.json 不见了（可能被卸载过），重新注册 AUMID 与协议');
+      this.registration = { status: 'pending', at: null, error: null };
+      this.degraded = false;
+    }
     if (this.registration.status === 'ok' || this.registration.status === 'skipped') {
       return this.registration;
     }
