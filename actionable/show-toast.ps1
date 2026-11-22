@@ -51,7 +51,7 @@ param(
   [string]$Body = '是否允许把这次改动写入工作区？',
   [string]$Id = '',
   [string]$AppId = 'DshDesktopNotifyLab',
-  [string]$Attribution = 'dsh-desktop-notify-lab',
+  [string]$Attribution = '',
   [string]$Logo = '',
   [string]$Hint = '',
   [string]$AllowText = '允许',
