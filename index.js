@@ -35,7 +35,7 @@ import {
   createWindowRaiser,
   isOverlayState,
   resolveTargetProcessId,
-} from './lib/raise-window.js?rev=6'
+} from './lib/raise-window.js?rev=9'
 // 可点击通知的后端（Windows 真实现；macOS 桩；其它平台 noop）。
 // 注意：改了 actionable/ 里的文件后，同样要把 ?rev= 加一，重载才会拿到新代码。
 import { createBackend, capabilitiesFor, DECISIONS } from './actionable/js/backends/index.js?rev=1'
@@ -285,10 +285,53 @@ export function apply(ctx) {
     return ''
   }
 
+  /** 看门狗当前盯的进程号；0 表示没盯。避免每次 applyBadge 都重发指令。 */
+  let watchedTarget = 0
+
+  /** 最近一次「全部标已读」的原因与时间：/ping 里用来确认是哪条通路清的徽标。 */
+  let lastAck = null
+
+  /**
+   * 让前台看门狗跟着徽标状态开关。
+   *
+   * 客户端的 ack 依赖页面事件（focus / visibility），窗口被系统挂起、渲染进程被回收、
+   * 或者 Windows 把通知卡的焦点还回来时都可能漏掉，徽标就会一路加下去。
+   * 这里改成宿主半自己用 Win32 看前台进程：只要 DSH 窗口回到前台并且徽标亮着，
+   * 就把提醒标成已读——不再依赖页面是否还活着。
+   */
+  function syncBadgeWatch(state) {
+    const target = state === 'alert' ? resolveTargetProcessId() : undefined
+    const want = target ?? 0
+    if (want === watchedTarget) return
+    let ok = false
+    try {
+      ok = raiser.watch(want) !== false
+    } catch (error) {
+      ctx.logger?.warn?.(`[desktop-notify] 开关前台看门狗失败：${String(error)}`)
+    }
+    if (ok) watchedTarget = want
+  }
+
+  /** 把所有提醒标成已读：窗口回到前台、客户端 ack 都走这里。幂等。 */
+  function acknowledgeAll(reason) {
+    if (disposed) return
+    lastAck = { reason: String(reason ?? ''), at: Date.now() }
+    let changed = false
+    for (const event of events) {
+      if (event.ack) continue
+      event.ack = true
+      changed = true
+    }
+    lastFocusedAt = Date.now()
+    if (openToasts.size > 0) dismissOpenToast(reason)
+    if (changed) applyBadge()
+  }
+
   /** 把算出来的颜色刷到任务栏（只在变化时发指令）。 */
   function applyBadge() {
     if (disposed) return
     const want = desiredBadge()
+    syncBadgeWatch(want.state)
     if (want.state === badge && want.count === badgeCount) return
     const changed = want.state !== badge
     badge = want.state
@@ -297,6 +340,15 @@ export function apply(ctx) {
     if (target === undefined) return
     raiser.overlay(want.state, target, badgeLabel(want.state, want.count), changed && want.state !== 'none')
   }
+
+  // 宿主侧兜底：徽标亮着、且 DSH 窗口回到前台 → 视作用户看过了，全部标已读。
+  const stopFocusWatch = raiser.onFocus((pid) => {
+    if (disposed) return
+    if (badge !== 'alert') return
+    const target = resolveTargetProcessId()
+    if (target === undefined || pid !== target) return
+    acknowledgeAll('窗口回到前台（宿主看门狗）')
+  })
 
   /** 向所有 SSE 订阅者推一条自定义事件。 */
   function broadcastNamed(name, payload) {
@@ -836,7 +888,11 @@ export function apply(ctx) {
         lastReply: raiser.lastReply(),
         lastReport,
         recentReports,
-        worker: 'v5',
+        worker: 'v8',
+        watchdog: { target: watchedTarget, foregroundPid: raiser.foregroundPid() },
+        startError: raiser.startError?.() ?? null,
+        lastAck,
+        lastFocusedAt,
         platform: process.platform,
         capabilities: backendCaps,
         targetProcessId: resolveTargetProcessId() ?? null,
@@ -851,13 +907,9 @@ export function apply(ctx) {
           return
         }
         const since = Number.isInteger(body?.since) ? body.since : -1
-        // 客户端每轮轮询都会带 focused：回到窗口前，就把还挂着的气泡收掉。
-        if (body?.focused === true) {
-          lastFocusedAt = Date.now()
-          if (openToasts.size > 0) {
-            dismissOpenToast('窗口回到前台')
-          }
-        }
+        // 客户端每轮轮询都会带 focused：窗口在前台就等于用户看过了，
+        // 顺手把提醒标已读（否则光标跳过的旧事件会永远挂在徽标上）。
+        if (body?.focused === true) acknowledgeAll('窗口在前台（客户端轮询）')
         respond(res, 200, {
           ok: true,
           cursor: seq,
@@ -882,8 +934,7 @@ export function apply(ctx) {
           respond(res, 400, { ok: false, reason: error })
           return
         }
-        for (const event of events) event.ack = true
-        applyBadge()
+        acknowledgeAll('客户端 ack')
         respond(res, 200, { ok: true, badge })
       })
       return
@@ -1009,6 +1060,7 @@ export function apply(ctx) {
     }
     return () => {
       disposed = true
+      stopFocusWatch()
       for (const res of subscribers) {
         try {
           res.end()
